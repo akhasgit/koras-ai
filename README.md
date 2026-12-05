@@ -1,138 +1,125 @@
-# Koras Demo API
+# Koras AI backend
 
-A Modal-hosted FastAPI service that powers the `/demo` page on the Koras
-marketing site. It takes a short voice clip, extracts acoustic features,
-transcribes it with Whisper, analyzes the transcript with Claude, and returns
-scores plus written feedback.
+[![Tests](https://github.com/akhasgit/koras-ai/actions/workflows/tests.yml/badge.svg)](https://github.com/akhasgit/koras-ai/actions/workflows/tests.yml)
 
-## Layout
+The speech-coaching API behind Koras. It takes a voice recording, measures how it was said (pitch, pace, voice quality, pauses), transcribes it with Whisper, has Claude analyse what was said, and returns scores with coaching feedback. The same pipeline powers practice modes for IELTS speaking, job interviews, reading aloud, listening comprehension, vocabulary and pronunciation.
 
-```
-backend/
-├── app.py            # single-file Modal app
-├── requirements.txt  # for local tooling only (Modal builds from the image spec in app.py)
-├── .env.example
-└── README.md         # you are here
-```
+**Stack:** Python 3.11 · FastAPI · Pydantic · OpenAI Whisper and TTS · Anthropic Claude · Praat (parselmouth) and librosa · ffmpeg · Docker and gunicorn
 
-Everything the service needs at runtime is declared in the Modal image at the
-top of `app.py`. The `requirements.txt` here is only for local linting /
-IDE type hints.
+## How a recording is scored
 
-## Prerequisites
-
-```bash
-pip install modal
-modal token new
+```mermaid
+flowchart LR
+    A[Audio upload<br/>webm, m4a, mp3, wav] --> N[ffmpeg<br/>16 kHz mono WAV]
+    N --> F[Acoustic features<br/>Praat + librosa]
+    N --> W[Transcript<br/>Whisper]
+    F --> S[Rule-based scores<br/>services/scoring.py]
+    W --> C[Transcript analysis<br/>Claude, strict JSON]
+    C --> S
+    S --> K[Coach feedback<br/>Claude]
+    S --> R[Response<br/>scores, metrics, analysis, feedback]
+    K --> R
 ```
 
-Then create the secrets Modal will inject at runtime:
-
-```bash
-modal secret create openai-api-key       OPENAI_API_KEY=sk-...
-modal secret create anthropic-api-key    ANTHROPIC_API_KEY=sk-ant-...
-```
-
-## Deploy
-
-```bash
-cd backend
-modal deploy app.py
-```
-
-Modal will print a URL that looks like:
-
-```
-https://<your-username>--koras-demo-fastapi-app.modal.run
-```
-
-Copy that and drop it into `koras-web/.env.local`:
-
-```
-NEXT_PUBLIC_DEMO_API_URL=https://<your-username>--koras-demo-fastapi-app.modal.run
-```
-
-Then restart the Next.js dev server so it picks up the new env var.
-
-## Dev loop (hot reload)
-
-```bash
-modal serve app.py
-```
-
-Every time you save `app.py`, Modal redeploys the function. Use this while
-iterating on prompts and scoring formulas — much faster than `modal deploy`.
+Feature extraction and transcription run in parallel, and CPU-heavy work is capped by a semaphore sized to the machine. The scores are deterministic: pitch variation, pace against a 130 words-per-minute target, filler rate, harmonics-to-noise ratio and hedging each map to a 0 to 100 score, so the model explains the score but never decides it. If the coach-feedback call fails, the endpoint still returns scores with a fallback message.
 
 ## Endpoints
 
-### `GET /health`
+`/health` and `/analyze` are public. Every other route needs the `x-koras-secret` header to match `KORAS_INTERNAL_SECRET`, and the check fails closed when the secret is unset.
 
-Liveness probe.
+| Area | Endpoints |
+| --- | --- |
+| Voice sample | `POST /analyze` |
+| IELTS speaking | `POST /analyze-ielts-speaking` |
+| Interview practice | `POST /generate-interview-questions`, `POST /analyze-interview-answer` |
+| AI tutor | `POST /analyze-ai-tutor` |
+| Daily plan | `POST /generate-daily-plan` |
+| Reading | `POST /generate-reading-program`, `POST /generate-reading-stage`, `POST /analyze-reading` |
+| Listening | `POST /synthesize-listening-audio`, `POST /analyze-listening-response` |
+| Vocabulary | `POST /generate-vocabulary-words`, `POST /analyze-vocabulary-sentence`, `POST /analyze-vocabulary-speech`, `POST /analyze-pronunciation` |
+| Speech clarity | `POST /generate-clarity-passage`, `POST /analyze-clarity-read`, `POST /generate-clarity-drills`, `POST /score-clarity-drill`, `POST /synthesize-clarity-audio` |
+| Speech check | `POST /analyze-speech-check`, `POST /rescore-speech-check` |
+| Health | `GET /health` |
+
+Full request and response schemas are at `/docs` when the server is running.
+
+### Example: `POST /analyze`
 
 ```bash
-curl https://<your-url>/health
-# {"status":"ok"}
+curl -X POST -F "audio=@clip.webm" http://localhost:8000/analyze
 ```
-
-### `POST /analyze`
-
-Multipart upload. Field name: `audio`. Accepts webm, mp3, m4a, wav — anything
-ffmpeg can decode. 10 MB limit.
-
-```bash
-curl -X POST -F "audio=@clip.webm" https://<your-url>/analyze
-```
-
-Response shape (see `AnalyzeResponse` in `app.py`):
 
 ```jsonc
 {
   "scores":   { "pitch": 82, "pace": 74, "clarity": 88, "resonance": 79, "confidence": 70, "overall": 79 },
-  "metrics":  { "duration_seconds": 28.4, "words_per_minute": 152.3, "mean_pitch_hz": 189.1, "pitch_std_hz": 42.7, "hnr_db": 18.2, "pause_count": 4, "long_pause_count": 1 },
+  "metrics":  { "duration_seconds": 28.4, "words_per_minute": 152.3, "mean_pitch_hz": 189.1,
+                "pitch_std_hz": 42.7, "hnr_db": 18.2, "pause_count": 4, "long_pause_count": 1 },
   "transcript": "Hi, my name is...",
-  "transcript_analysis": { ... },
+  "transcript_analysis": { "filler_analysis": { "count": 3, "...": "..." }, "...": "..." },
   "coach_feedback": "There's a real warmth in how you land on key words...",
   "archetype": "The Warm Communicator"
 }
 ```
 
-## Cost (approx. per request)
+## Project layout
 
-| Item | Cost |
-|---|---|
-| Whisper `whisper-1` for a 30 s clip | ~$0.003 |
-| Claude transcript analysis (~1.5k in / 600 out) | ~$0.010 |
-| Claude coach feedback (~500 in / 100 out) | ~$0.003 |
-| Modal compute (~10 s @ 2 CPU) | ~$0.002 |
-| **Total** | **~$0.018** |
+```
+routes/       HTTP layer: one router per feature, auth dependencies
+controllers/  request handling: validation, orchestration, error mapping
+services/     audio processing, model calls, scoring logic
+prompts/      prompt templates, one file per feature
+models/       Pydantic request and response schemas
+utils/        auth, JSON fence stripping, filler counting, logging
+tests/        pytest suite, runs offline
+evals/        labelled cases and scorers for model behaviour
+```
 
-## Tuning
+## Run locally
 
-A few named constants at the top of `app.py`:
+```bash
+cp .env.example .env          # add OPENAI_API_KEY, ANTHROPIC_API_KEY, KORAS_INTERNAL_SECRET
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+uvicorn main:app --reload --port 8000
+```
 
-| Constant | Default | When to change |
-|---|---|---|
-| `CLAUDE_MODEL` | `claude-sonnet-4-5` | Bump to `claude-sonnet-4-6` when available |
-| `MAX_UPLOAD_BYTES` | 10 MB | Raise if you extend demo beyond 30 s |
-| `MIN_TRANSCRIPT_WORDS` | 10 | Lower to 5 if real 30 s clips get rejected |
-| `ALLOWED_ORIGINS` | localhost + koras.com | Add staging / custom domains here |
+ffmpeg must be installed on the machine (`brew install ffmpeg` or `apt install ffmpeg`).
 
-## Troubleshooting
+### Docker
 
-- **CORS errors** — add your origin to `ALLOWED_ORIGINS` and redeploy.
-- **"Audio too short or unclear"** on real 30 s clips — Whisper sometimes
-  returns short transcripts on unclear audio. Drop `MIN_TRANSCRIPT_WORDS` to
-  5 in `app.py`.
-- **Cold start ≥ 30 s** — add `keep_warm=1` to the `@app.function(...)`
-  decorator. Costs ~$5/month, eliminates cold starts.
-- **Claude returns invalid JSON** — `_strip_fences` handles markdown fences
-  and stray prose; if you see failures, the error message includes a 300-char
-  preview of the response to help you iterate on the prompt.
-- **Scores look off** — `print(features)` at the top of `compute_scores` and
-  check the Modal dashboard logs for the raw measurements.
+```bash
+docker build -t koras-ai .
+docker run --env-file .env -p 8000:8000 koras-ai
+```
 
-## Out of scope (for now)
+The image runs gunicorn with four uvicorn workers and a 180-second timeout for long recordings.
 
-- No auth, rate limiting, or persistence.
-- No audio storage — every clip is analyzed and forgotten within the request.
-- No payment wiring.
+### Configuration
+
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `OPENAI_API_KEY` | Yes | Whisper transcription and text-to-speech |
+| `ANTHROPIC_API_KEY` | Yes | Transcript analysis, grading and feedback |
+| `KORAS_INTERNAL_SECRET` | Yes | Shared secret for internal routes |
+| `CLAUDE_MODEL` | No | Defaults to `claude-sonnet-4-5` |
+| `ALLOWED_ORIGINS` | No | Comma-separated CORS origins |
+| `KORAS_PHONE_URL` | No | Optional phoneme-alignment service for pronunciation scoring |
+
+## Testing
+
+The suite covers the scoring formulas and band boundaries, archetype selection, JSON recovery from model replies, the auth check, and the `/analyze` endpoint end to end with ffmpeg, Whisper and Claude replaced by fakes. It runs offline in about two seconds and on every push through GitHub Actions.
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest -q
+```
+
+## Evaluation
+
+`evals/transcript_cases.jsonl` holds 12 short self-introductions, each labelled by hand with its filler and hedge counts using the definitions in `prompts/analyze.py`. `evals/run_transcript_eval.py` runs them through the Claude analysis and also scores the regex filler counter in `utils/text.py` as a baseline. It prints exact-match, within-one and mean-absolute-error figures for each.
+
+```bash
+ANTHROPIC_API_KEY=sk-ant-... python evals/run_transcript_eval.py --show-misses
+```
+
+<!-- Paste the latest results table here after running the eval. -->
